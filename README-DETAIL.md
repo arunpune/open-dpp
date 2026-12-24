@@ -32,9 +32,22 @@
 10. [Domain Glossary](#10-domain-glossary)
 11. [Environment & Configuration Reference](#11-environment--configuration-reference)
 12. [Deployment, Docker & Local Development](#12-deployment-docker--local-development)
-13. [Testing Strategy, Code Quality & CI/CD](#13-testing-strategy-code-quality--cicd)
-14. [Documentation Drift & Notable Implementation Details](#14-documentation-drift--notable-implementation-details)
-15. [Additional Resources & Contributing](#15-additional-resources--contributing)
+13. [Deploying to Render with MongoDB Atlas](#13-deploying-to-render-with-mongodb-atlas)
+    - 13.1 [Deployment Architecture](#131-deployment-architecture)
+    - 13.2 [Prerequisites & External Service Requirements](#132-prerequisites--external-service-requirements)
+    - 13.3 [Step 1: Set Up MongoDB Atlas](#133-step-1-set-up-mongodb-atlas)
+    - 13.4 [Step 2: Set Up S3-Compatible Object Storage](#134-step-2-set-up-s3-compatible-object-storage)
+    - 13.5 [Step 3: Set Up SMTP Email Delivery](#135-step-3-set-up-smtp-email-delivery)
+    - 13.6 [Step 4: Generate Secrets](#136-step-4-generate-secrets)
+    - 13.7 [Step 5: Create the Render Web Service from GitHub](#137-step-5-create-the-render-web-service-from-github)
+    - 13.8 [Step 6: Configure Environment Variables on Render](#138-step-6-configure-environment-variables-on-render)
+    - 13.9 [Step 7: Two-Pass `OPEN_DPP_URL` Setup & First Deploy](#139-step-7-two-pass-open_dpp_url-setup--first-deploy)
+    - 13.10 [Step 8: Post-Deploy Verification Checklist](#1310-step-8-post-deploy-verification-checklist)
+    - 13.11 [Optional: Declarative `render.yaml` Blueprint Snippet](#1311-optional-declarative-renderyaml-blueprint-snippet)
+    - 13.12 [Troubleshooting Common Render & Atlas Issues](#1312-troubleshooting-common-render--atlas-issues)
+14. [Testing Strategy, Code Quality & CI/CD](#14-testing-strategy-code-quality--cicd)
+15. [Documentation Drift & Notable Implementation Details](#15-documentation-drift--notable-implementation-details)
+16. [Additional Resources & Contributing](#16-additional-resources--contributing)
 
 ---
 
@@ -786,7 +799,300 @@ cd apps/client && pnpm exec vitest run src/path/to/file.spec.ts
 
 ---
 
-## 13. Testing Strategy, Code Quality & CI/CD
+## 13. Deploying to Render with MongoDB Atlas
+
+This step-by-step guide deploys **open-dpp** directly from a **GitHub** repository as a **Docker Web Service** on **[Render](https://www.render.com)** connected to **[MongoDB Atlas](https://cloud.mongodb.com/v2)**.
+
+> [!WARNING]
+> open-dpp validates **all** MongoDB, S3, SMTP, and Auth variables on boot (`packages/env/src/env.ts`). The container **will exit immediately** if any required S3 or SMTP variable is missing — even if you only intend to evaluate the UI. Provision MongoDB Atlas, S3 storage, and SMTP **before** triggering the final deploy.
+
+### 13.1 Deployment Architecture
+
+```mermaid
+flowchart LR
+    GH["GitHub Repository\n(branch: main)"] -->|Auto-Deploy on Push| Build["Render Docker Build\n(./Dockerfile multi-stage)"]
+    Build --> Web["Render Web Service\nopen-dpp Container\nPORT=3000 & OPEN_DPP_PORT=3000\nHealth: /api/v2/status"]
+
+    Web -->|TLS mongodb+srv://\nReplica Set Txns| Atlas[("MongoDB Atlas\ncloud.mongodb.com/v2\n(M0+ Replica Set)")]
+    Web -->|HTTPS Port 443\nS3 API (SSL=true)| S3[("S3-Compatible Storage\nHetzner / Cloudflare R2 / AWS S3\n2 private buckets")]
+    Web -->|STARTTLS Port 587\nSMTP Auth| SMTP["SMTP Provider\n(Brevo / Resend / Mailgun)"]
+    Web -.->|Optional HTTPS| Mistral["Mistral AI API\n(OPEN_DPP_MISTRAL_API_KEY)"]
+    Web -.->|Optional HTTP| ClamAV["ClamAV REST Service\n(OPEN_DPP_CLAMAV_URL)"]
+
+    Users["Users / API Clients /\nGS1 Scanners"] -->|HTTPS 443 + WSS| Web
+```
+
+### 13.2 Prerequisites & External Service Requirements
+
+| Requirement | Notes |
+| :--- | :--- |
+| **GitHub account & repo** | Your repository (or fork of `open-dpp/open-dpp`) containing the root [`Dockerfile`](./Dockerfile) and [`docker/startup.sh`](./docker/startup.sh). |
+| **Render account** | Free tier sleeps after inactivity and has only 512 MB RAM (tight for NestJS + Sharp + LangChain + Docker build). **Recommended:** **Standard (2 GB RAM)**, or at least **Starter** (always-on) for small tests. Keep **Instance Count = `1`** (see Section 13.7). |
+| **MongoDB Atlas account** | [cloud.mongodb.com/v2](https://cloud.mongodb.com/v2). Even the **M0 Free** tier is a replica set, so multi-document transactions work out of the box. |
+| **S3-compatible object storage** | **Required.** Render has no built-in S3 service. Examples: Hetzner Object Storage, Cloudflare R2, AWS S3, Backblaze B2, or a self-hosted RustFS instance. |
+| **SMTP email provider** | **Required.** Render blocks outbound SMTP port `25`. Use **port `587` (STARTTLS)** with providers like Brevo, Resend SMTP, Postmark, or Mailgun. |
+| **Mistral AI API key** | *Optional* at runtime (`packages/env/src/env.ts` marks `OPEN_DPP_MISTRAL_API_KEY` optional; needed only when enabling the AI passport chat). |
+| **ClamAV REST scanner** | *Optional.* When unset, file uploads are accepted unscanned and a startup warning is logged. Requires ~1–2 GB RAM if deployed separately. |
+
+### 13.3 Step 1: Set Up MongoDB Atlas
+
+1. Log in to **[MongoDB Atlas](https://cloud.mongodb.com/v2)** and create or select a **Project**.
+2. Click **Create → Cluster** and provision a cluster (an **M0 Free** cluster works for testing; **M10+** is recommended for production backups and dedicated throughput).
+   - Pick the Atlas cloud region **closest to your Render service region** (for example, both in Frankfurt/EU Central) to keep transaction latency low.
+3. Under **Security → Database Access**, click **Add New Database User**:
+   - Choose **Password** authentication.
+   - Give the user a dedicated username (e.g., `open_dpp_app`) and a strong password.
+   - Assign **Built-in Role**: `Read and write to any database` (or restrict to your specific database `open-dpp` with `readWrite`).
+4. Under **Security → Network Access**, click **Add IP Address**:
+   - **Production (recommended):** Copy your Render service's **Outbound IP Addresses** from the Render Dashboard (**Connect → Outbound**) after creating the service in Step 5 and add each IP here.
+   - **Quick initial setup / free tier:** You may temporarily select **Allow Access from Anywhere (`0.0.0.0/0`)** with a strong password, then tighten it once you have static outbound IPs.
+5. Under **Deployment → Database**, click **Connect → Drivers → Node.js** and copy your `mongodb+srv://` URI.
+6. **Add the database name explicitly** in the URI path before the `?` query string:
+
+   ```text
+   mongodb+srv://open_dpp_app:<URL_ENCODED_PASSWORD>@<cluster>.mongodb.net/open-dpp?retryWrites=true&w=majority&appName=<cluster>
+   ```
+
+> [!CAUTION]
+> - **URL-encode special characters** in the password (`@` → `%40`, `:` → `%3A`, `/` → `%2F`, `#` → `%23`, `%` → `%25`).
+> - When `OPEN_DPP_MONGODB_URI` is set in production, `generateMongoConfig` (`apps/main/src/database/config.ts`) **ignores** `OPEN_DPP_MONGODB_DATABASE`. Always include `/open-dpp` (or your chosen DB name) inside the URI path.
+
+### 13.4 Step 2: Set Up S3-Compatible Object Storage
+
+open-dpp uses the `minio` JS client SDK (`apps/main/src/media/infrastructure/media.service.ts`) to talk to any S3-compatible service.
+
+1. Create **two private buckets** *before* deploying (the app never creates buckets itself and needs no public-read policy because downloads are proxied by the backend):
+   - `open-dpp` (for passport files & media — matches `OPEN_DPP_S3_DEFAULT_BUCKET`)
+   - `open-dpp-profile-pictures` (for organization/profile pictures — matches `OPEN_DPP_S3_PROFILE_PICTURE_BUCKET`)
+   - Object versioning is optional (when enabled, upload version IDs are stored in media metadata).
+2. Create an **Access Key** and **Secret Key** with object read, write, and delete permissions on both buckets.
+3. Note your provider's endpoint values (do **not** include `https://` in `OPEN_DPP_S3_ENDPOINT`):
+
+| Provider | `OPEN_DPP_S3_ENDPOINT` | `OPEN_DPP_S3_PORT` | `OPEN_DPP_S3_SSL` | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hetzner Object Storage** | `nbg1.your-objectstorage.com` | `443` | `"true"` | Best match: `MediaService` hardcodes `region: "nbg1"`. |
+| **Cloudflare R2** | `<account-id>.r2.cloudflarestorage.com` | `443` | `"true"` | Accepts arbitrary signing region; S3 API credentials created under **R2 → Manage R2 API Tokens**. |
+| **AWS S3** | `s3.<region>.amazonaws.com` | `443` | `"true"` | Note hardcoded `region: "nbg1"` in `MediaService` — verify signing compatibility if your bucket is not in a region accepting it. |
+
+### 13.5 Step 3: Set Up SMTP Email Delivery
+
+open-dpp sends verification, password-reset, email-change, and organization invitation emails via Nodemailer (`apps/main/src/email/email.service.ts`).
+
+1. Sign up for an SMTP provider (e.g., **Brevo**, **Resend**, **Postmark**, or **Mailgun**) and verify your sender domain/address.
+2. Gather the SMTP credentials using **port `587` (STARTTLS)**:
+
+| Variable | Example (Brevo) | Example (Resend SMTP) |
+| :--- | :--- | :--- |
+| `OPEN_DPP_MAIL_HOST` | `smtp-relay.brevo.com` | `smtp.resend.com` |
+| `OPEN_DPP_MAIL_PORT` | `587` | `587` |
+| `OPEN_DPP_MAIL_USER` | `<brevo-smtp-login>` | `resend` |
+| `OPEN_DPP_MAIL_PASSWORD` | `<brevo-smtp-key>` | `<resend-api-key>` |
+| `OPEN_DPP_MAIL_SENDER_ADDRESS` | `no-reply@yourdomain.com` | `no-reply@yourdomain.com` |
+
+> [!WARNING]
+> Use **port `587`**, not `25` or `465`. Render blocks outbound port `25`, and `EmailService.setupTransporter()` does not set `secure: true` explicitly (which Nodemailer expects for port `465` implicit TLS).
+
+### 13.6 Step 4: Generate Secrets
+
+Run locally to generate a cryptographically strong auth secret:
+
+```bash
+openssl rand -hex 32
+```
+
+Save this value for `OPEN_DPP_AUTH_SECRET`.
+
+> [!CAUTION]
+> **Do not rotate `OPEN_DPP_AUTH_SECRET` casually** after enabling the OAuth Provider: `jwks` private keys in MongoDB are encrypted with it. Changing the secret requires deleting documents in the `jwks` collection and forces re-login on any Trusted Client.
+
+Also decide your initial **one-time bootstrap admin** credentials (`OPEN_DPP_AUTH_ADMIN_USERNAME` as an email address and `OPEN_DPP_AUTH_ADMIN_PASSWORD`). They are applied only when zero `admin` users exist in MongoDB.
+
+### 13.7 Step 5: Create the Render Web Service from GitHub
+
+1. Sign in to **[Render](https://www.render.com)** and click **New → Web Service**.
+2. Choose **Build and deploy from a Git repository** and connect your GitHub account.
+3. Select your `open-dpp` repository and configure the service:
+
+| Render Setting | Value | Reason |
+| :--- | :--- | :--- |
+| **Name** | e.g., `open-dpp` | Determines default URL `https://open-dpp.onrender.com` (or with random suffix). |
+| **Region** | Same region as Atlas (e.g., `Frankfurt (EU Central)`) | Minimizes MongoDB transaction latency. |
+| **Branch** | `main` | Deploys on push when Auto-Deploy is enabled. |
+| **Root Directory** | *(leave empty)* | Monorepo root is required by `Dockerfile`. |
+| **Runtime** | **Docker** | Uses the multi-stage production [`Dockerfile`](./Dockerfile). |
+| **Dockerfile Path** | `./Dockerfile` | Explicit path at repo root. |
+| **Docker Build Context** | `.` | Needed so all `apps/*` and `packages/*` copy in. |
+| **Instance Type** | **Standard (2 GB RAM)** *(recommended)* | Prevents build/runtime OOM with NestJS, Sharp, and LangChain. |
+| **Instances** | **`1`** | In-process Better Auth rate limits, Socket.IO gateway (no Redis adapter), and loopback MCP client expect a single process. |
+| **Health Check Path** | `/api/v2/status` | Anonymous endpoint returning status & version (same probe used in `.github/workflows/e2e.yml`). |
+| **Auto-Deploy** | **On Commit** | Rebuilds automatically on push to `main`. |
+
+> **Do not click Deploy yet** if your UI lets you add environment variables first — otherwise move right into Step 6 before the first deploy completes.
+
+### 13.8 Step 6: Configure Environment Variables on Render
+
+Open **Environment** in your Render Web Service settings and add the variables below:
+
+#### Required Variables
+
+| Key | Value / Example |
+| :--- | :--- |
+| `PORT` | `3000` *(tells Render which port to route traffic & health checks to)* |
+| `OPEN_DPP_PORT` | `3000` *(must match `PORT`! Used by NestJS and the loopback MCP client)* |
+| `OPEN_DPP_URL` | `https://open-dpp.onrender.com` *(exact bare origin — no trailing slash or path; see Step 7)* |
+| `OPEN_DPP_MONGODB_URI` | `mongodb+srv://open_dpp_app:<encoded-pass>@<cluster>.mongodb.net/open-dpp?retryWrites=true&w=majority&appName=<cluster>` |
+| `OPEN_DPP_S3_ENDPOINT` | `nbg1.your-objectstorage.com` *(no `https://` prefix)* |
+| `OPEN_DPP_S3_PORT` | `443` |
+| `OPEN_DPP_S3_SSL` | `true` |
+| `OPEN_DPP_S3_ACCESS_KEY` | `<your-s3-access-key>` |
+| `OPEN_DPP_S3_SECRET_KEY` | `<your-s3-secret-key>` |
+| `OPEN_DPP_S3_DEFAULT_BUCKET` | `open-dpp` |
+| `OPEN_DPP_S3_PROFILE_PICTURE_BUCKET` | `open-dpp-profile-pictures` |
+| `OPEN_DPP_MAIL_HOST` | `smtp-relay.brevo.com` |
+| `OPEN_DPP_MAIL_PORT` | `587` |
+| `OPEN_DPP_MAIL_USER` | `<smtp-username>` |
+| `OPEN_DPP_MAIL_PASSWORD` | `<smtp-password>` |
+| `OPEN_DPP_MAIL_SENDER_ADDRESS` | `no-reply@yourdomain.com` |
+| `OPEN_DPP_AUTH_SECRET` | `<output of openssl rand -hex 32>` |
+
+#### Recommended Production Variables
+
+| Key | Value / Example | Notes |
+| :--- | :--- | :--- |
+| `OPEN_DPP_LOG_FORMAT` | `json` | Structured logs in Render log viewer. |
+| `OPEN_DPP_AUTH_ADMIN_USERNAME` | `admin@yourdomain.com` | One-time bootstrap admin email (must pair with password). |
+| `OPEN_DPP_AUTH_ADMIN_PASSWORD` | `<strong-password>` | One-time bootstrap admin password. |
+| `OPEN_DPP_INSTANCE_SIGNUP_ENABLED` | `false` | Optional: lock down public self-signup. |
+| `OPEN_DPP_INSTANCE_ORGANIZATION_CREATION_ENABLED` | `false` | Optional: restrict org creation to admins only. |
+| `OPEN_DPP_BUILD_API_DOC` | `false` | Set `true` only if you want Swagger UI mounted at `/api`. |
+
+#### Optional Feature Variables
+
+| Key | Value / Example | Notes |
+| :--- | :--- | :--- |
+| `OPEN_DPP_MISTRAL_API_KEY` | `<your-mistral-key>` | Enables the per-organization AI passport assistant. |
+| `OPEN_DPP_PERMALINK_BASE_URL` | `https://dpp.yourdomain.com/p` | Custom default base URL for published permalinks. |
+| `OPEN_DPP_CLAMAV_URL` | `http://<private-clamav-host>:9000` | Deploy `ajilaag/clamav-rest` as a Render Private Service (1–2 GB RAM). |
+| `OPEN_DPP_DEFAULT_MODEL_CREATE_CAP` | `0` | `0` = unlimited passports per org. |
+| `OPEN_DPP_DEFAULT_AI_TOKEN_QUOTA` | `0` | `0` = unlimited monthly AI tokens per org. |
+| `OPEN_DPP_DEFAULT_MEDIA_STORAGE_CAP` | `0` | `0` = unlimited media storage (MB) per org. |
+| `OPEN_DPP_DEFAULT_ORGANIZATION_MEMBER_CAP` | `0` | `0` = unlimited members per org. |
+| `OPEN_DPP_OAUTH_PROVIDER_ENABLED` | `false` | If `true`, also set `CLIENT_ID`, `CLIENT_SECRET`, `REDIRECT_URIS`, and ensure `OPEN_DPP_URL` is `https://`. |
+
+> [!IMPORTANT]
+> `NODE_ENV=production` is already baked into the [`Dockerfile`](./Dockerfile). Do **not** override `OPEN_DPP_BACKEND_MAIN` or `OPEN_DPP_FRONTEND_ROOT` on Render.
+
+### 13.9 Step 7: Two-Pass `OPEN_DPP_URL` Setup & First Deploy
+
+Because `docker/startup.sh` writes `${OPEN_DPP_URL}/api` into `config.json` on every container start and Better Auth uses `OPEN_DPP_URL` as its sole `baseURL` / `trustedOrigins`:
+
+1. **First Deploy:** Trigger **Create Web Service** (or **Manual Deploy → Deploy latest commit**).
+2. Copy the assigned Render URL (e.g., `https://open-dpp-a1b2.onrender.com`), **or** attach a custom domain under **Settings → Custom Domains** and wait for TLS provisioning.
+3. If your actual origin differs from what you entered in Step 6, update `OPEN_DPP_URL` to the **exact bare origin** (for example, `https://dpp.yourdomain.com` — **no trailing slash**, no `/api`, no path).
+4. Click **Save Changes** (Render automatically restarts/redeploys with the new `config.json`).
+5. **Tighten Atlas Network Access:** Copy Render's outbound IPs into MongoDB Atlas (**Network Access**) and remove `0.0.0.0/0` if you used it temporarily.
+
+### 13.10 Step 8: Post-Deploy Verification Checklist
+
+1. **Inspect Render Logs** — confirm all of these appear without errors:
+   - `Runtime configuration generated:` with the exact `API_URL: https://<your-domain>/api`
+   - `Admin Account created` *(first boot only, when admin env pair is set)*
+   - `Auth initialized`
+   - `Connected to MCP server: http://localhost:3000/api/v2/sse`
+   - *(Expected if ClamAV is unset)* `OPEN_DPP_CLAMAV_URL is not set — uploaded files are not virus-scanned`
+2. **Verify Health Endpoint**:
+   ```bash
+   curl -i https://<your-domain>/api/v2/status
+   ```
+   Expect HTTP `200 OK` with JSON containing the running version (`6.1.1`).
+3. **Browser Smoke Tests**:
+   - Open `https://<your-domain>` and confirm the SPA loads cleanly with no `config.json` or CORS errors in DevTools.
+   - Sign in with `OPEN_DPP_AUTH_ADMIN_USERNAME` / `OPEN_DPP_AUTH_ADMIN_PASSWORD`.
+   - Create an organization, invite a test email (verifies **SMTP**).
+   - Create a template + passport and upload an image (verifies **MongoDB transactions** + **Sharp WebP** + **S3 upload/download proxy**).
+   - Publish a passport and open its public permalink / GS1 link (`https://<your-domain>/gs1/v1/01/<gtin>`).
+   - *(If `OPEN_DPP_MISTRAL_API_KEY` is set)* Enable AI Integration for the org and send a chat message to verify the **Socket.IO** (`/api/v2/ai-socket`) + **MCP** loopback flow.
+
+### 13.11 Optional: Declarative `render.yaml` Blueprint Snippet
+
+To manage the service as Infrastructure-as-Code, save a file like this as `render.yaml` at your repo root (replace placeholder values; secrets marked `sync: false` are entered securely in the Render Dashboard):
+
+```yaml
+services:
+  - type: web
+    name: open-dpp
+    runtime: docker
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    region: frankfurt
+    plan: standard
+    numInstances: 1
+    healthCheckPath: /api/v2/status
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: OPEN_DPP_PORT
+        value: "3000"
+      - key: OPEN_DPP_URL
+        sync: false # e.g. https://dpp.yourdomain.com
+      - key: OPEN_DPP_LOG_FORMAT
+        value: json
+      - key: OPEN_DPP_MONGODB_URI
+        sync: false # mongodb+srv://.../open-dpp?retryWrites=true&w=majority
+      - key: OPEN_DPP_S3_ENDPOINT
+        sync: false
+      - key: OPEN_DPP_S3_PORT
+        value: "443"
+      - key: OPEN_DPP_S3_SSL
+        value: "true"
+      - key: OPEN_DPP_S3_ACCESS_KEY
+        sync: false
+      - key: OPEN_DPP_S3_SECRET_KEY
+        sync: false
+      - key: OPEN_DPP_S3_DEFAULT_BUCKET
+        value: open-dpp
+      - key: OPEN_DPP_S3_PROFILE_PICTURE_BUCKET
+        value: open-dpp-profile-pictures
+      - key: OPEN_DPP_MAIL_HOST
+        sync: false
+      - key: OPEN_DPP_MAIL_PORT
+        value: "587"
+      - key: OPEN_DPP_MAIL_USER
+        sync: false
+      - key: OPEN_DPP_MAIL_PASSWORD
+        sync: false
+      - key: OPEN_DPP_MAIL_SENDER_ADDRESS
+        sync: false
+      - key: OPEN_DPP_AUTH_SECRET
+        generateValue: true
+      - key: OPEN_DPP_AUTH_ADMIN_USERNAME
+        sync: false
+      - key: OPEN_DPP_AUTH_ADMIN_PASSWORD
+        sync: false
+      - key: OPEN_DPP_MISTRAL_API_KEY
+        sync: false
+```
+
+### 13.12 Troubleshooting Common Render & Atlas Issues
+
+| Symptom | Root Cause | Fix |
+| :--- | :--- | :--- |
+| `Environment is not properly configured` on boot | Missing or malformed env var (e.g., `OPEN_DPP_URL` has a trailing slash, boolean isn't literal `"true"`/`"false"`, or missing S3/SMTP key) | Compare logs against Section 11 & 13.8; fix the exact reported Zod field path. |
+| Health check timeout / `No open ports detected` | `PORT` and `OPEN_DPP_PORT` mismatch | Set **both** `PORT=3000` and `OPEN_DPP_PORT=3000` (or both to the same port). |
+| `MongoServerSelectionError` / connection timeout | Atlas IP allowlist blocks Render, or password has unencoded special characters | Add Render Outbound IPs in Atlas Network Access and URL-encode special characters in `OPEN_DPP_MONGODB_URI`. |
+| Writes land in `test` database on Atlas | Database name omitted from `OPEN_DPP_MONGODB_URI` | Add `/open-dpp` before `?` in `OPEN_DPP_MONGODB_URI`. |
+| `Bucket does not exist` on upload | S3 buckets were not pre-created, or wrong bucket name/key | Create both buckets (`OPEN_DPP_S3_DEFAULT_BUCKET`, `OPEN_DPP_S3_PROFILE_PICTURE_BUCKET`) before uploading. |
+| S3 signature / region error | Strict S3 endpoint rejects hardcoded `region: "nbg1"` in `MediaService` | Use an S3-compatible service accepting it (e.g., Hetzner `nbg1`, Cloudflare R2) or adjust `region` in `apps/main/src/media/infrastructure/media.service.ts`. |
+| Emails never send / SMTP hangs | Used blocked port `25`, or port `465` implicit TLS without `secure: true` | Switch to **port `587` (STARTTLS)** and verify SMTP credentials & sender domain. |
+| Sign-in fails with invalid origin / CSRF error | `OPEN_DPP_URL` does not match browser address bar origin | Set `OPEN_DPP_URL` to exact `https://<domain>` (no trailing slash) and redeploy. |
+| `MCP connect failed` crash at startup | Loopback SSE connection to `http://localhost:${OPEN_DPP_PORT}/api/v2/sse` failed | Confirm `OPEN_DPP_PORT` matches the bound port and the container has enough RAM to finish startup cleanly. |
+| Build or runtime OOM kill | Free tier (512 MB) exhausted by NestJS/Sharp/LangChain or Vite/TypeScript build | Upgrade Render Web Service plan to **Standard (2 GB RAM)**. |
+
+---
+
+## 14. Testing Strategy, Code Quality & CI/CD
 
 ### Testing Architecture
 
@@ -810,7 +1116,7 @@ cd apps/client && pnpm exec vitest run src/path/to/file.spec.ts
 
 ---
 
-## 14. Documentation Drift & Notable Implementation Details
+## 15. Documentation Drift & Notable Implementation Details
 
 During source-code analysis, the following discrepancies and subtle behaviors were identified and are documented accurately here:
 
@@ -823,10 +1129,12 @@ During source-code analysis, the following discrepancies and subtle behaviors we
 5. **E2E `NODE_ENV` Constraint**: Running E2E against `NODE_ENV=production` triggers Better Auth's built-in rate limiter (3 requests / 10 s per IP on auth endpoints), which is why CI leaves `NODE_ENV` unset during Playwright runs.
 6. **Optional Security/AI Services**: Both `OPEN_DPP_MISTRAL_API_KEY` (AI chat) and `OPEN_DPP_CLAMAV_URL` (upload virus scanning) are optional; the application runs without them, logging a warning when ClamAV is unset.
 7. **Stale label in `traceability-events/EVENTS.md`**: The doc mentions `OPENEPCIS_V3_0`, whereas `traceability-event-type.enum.ts` defines `OPENEPCIS`, `UNTP`, and `OPEN_DPP`.
+8. **AI key required vs. optional discrepancy**: `docs/reference/configuration.md` marks `OPEN_DPP_MISTRAL_API_KEY` as required (`Yes`), whereas `packages/env/src/env.ts` defines it as `.optional()`.
+9. **SMTP TLS configuration**: `EmailService.setupTransporter()` passes `{ host, port, auth }` to Nodemailer without an explicit `secure` option, so port `587` (STARTTLS) works out of the box while port `465` (implicit TLS) does not.
 
 ---
 
-## 15. Additional Resources & Contributing
+## 16. Additional Resources & Contributing
 
 - **Quick Start & Official Docs**: <https://docs.open-dpp.de> (source in [`docs/`](./docs))
 - **Contributing Guide**: [`CONTRIBUTING.md`](./CONTRIBUTING.md) (open an issue before large changes; PRs modifying workspace packages require a changeset)

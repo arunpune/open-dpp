@@ -74,6 +74,20 @@ If required files are absent, setup.sh downloads docker-compose.yml and .env.exa
 
 `scripts/setup.sh` is idempotent: it checks for Docker & OpenSSL, generates random secrets (`OPEN_DPP_AUTH_SECRET`, `OPEN_DPP_S3_SECRET_KEY`) into `.env` on first run, pulls images, and runs `docker compose up -d`.
 
+Idempotent means running scripts/setup.sh multiple times has the same final result as running it once.
+
+### After running setup.sh how to shutdown and restart again
+From the directory containing docker-compose.yml, shut the app down. This stops and removes the containers, but keeps their data volumes. Don’t add -v unless you intend to delete the stored data.
+```bash
+docker compose down
+```
+After restarting your computer, make sure Docker is running, return to that same directory, and start the app again:
+```bash
+docker compose up -d
+```
+
+
+
 | Service | Local URL | Purpose |
 | :--- | :--- | :--- |
 | **open-dpp App** | <http://localhost:3000> | NestJS API + Vue 3 SPA |

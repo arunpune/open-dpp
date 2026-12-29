@@ -61,6 +61,16 @@ curl -fsSL https://install.open-dpp.de | bash
 # Option B: From a cloned repository
 ./scripts/setup.sh
 ```
+### Option A — Standalone installer
+Downloads and executes the installer script directly.
+Intended for a machine without an open-dpp repository checkout.
+Creates docker-compose.yml, .env.example, .env, and starts the Docker stack.
+The curl | bash pattern executes remote code immediately, so it requires trust in the installer URL.
+
+### Option B — Cloned repository
+Runs the setup script already present in a cloned open-dpp repository.
+Better for development because you have the source code, scripts, and Compose configuration locally.
+If required files are absent, setup.sh downloads docker-compose.yml and .env.example; otherwise it uses the checked-in versions.
 
 `scripts/setup.sh` is idempotent: it checks for Docker & OpenSSL, generates random secrets (`OPEN_DPP_AUTH_SECRET`, `OPEN_DPP_S3_SECRET_KEY`) into `.env` on first run, pulls images, and runs `docker compose up -d`.
 
